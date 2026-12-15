@@ -144,7 +144,13 @@ export const FarmerDashboard: React.FC<FarmerDashboardProps> = ({
             {farmer.farm_name}
           </h1>
           <p className="mt-2 text-xs sm:text-sm text-emerald-100/90 leading-relaxed">
-            {farmer.village}, {farmer.district}, {farmer.state} • {farmer.total_livestock} {t.headOfLivestock} • {farmer.cooperative}
+            {[
+              [farmer.village, farmer.district, farmer.state].filter(Boolean).join(', '),
+              `${farmer.total_livestock} ${t.headOfLivestock}`,
+              farmer.cooperative
+            ]
+              .filter(Boolean)
+              .join(' • ')}
           </p>
 
           {/* Quick Action Matrix */}

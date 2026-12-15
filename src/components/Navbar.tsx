@@ -27,7 +27,8 @@ import {
   RefreshCw,
   Check,
   ChevronDown,
-  Cpu
+  Cpu,
+  LogOut
 } from 'lucide-react';
 import { LanguageCode } from '../types';
 import { useLanguage } from '../locales';
@@ -42,6 +43,9 @@ interface NavbarProps {
   offlineQueuedCount: number;
   onSyncOfflineData: () => void;
   alertsCount: number;
+  authenticatedEmail?: string | null;
+  authenticatedName?: string | null;
+  onLogout?: () => void;
 }
 
 export const Navbar: React.FC<NavbarProps> = ({
@@ -53,7 +57,10 @@ export const Navbar: React.FC<NavbarProps> = ({
   setIsOnline,
   offlineQueuedCount,
   onSyncOfflineData,
-  alertsCount
+  alertsCount,
+  authenticatedEmail,
+  authenticatedName,
+  onLogout
 }) => {
   const { language: ctxLang, setLanguage: ctxSetLang, t, meta } = useLanguage();
   const activeLang = propLang || ctxLang;
@@ -107,12 +114,9 @@ export const Navbar: React.FC<NavbarProps> = ({
 
   return (
     <header className="sticky top-0 z-40 bg-white/95 backdrop-blur border-b border-emerald-100 shadow-xs">
-      {/* Top Banner with Secondary Problem Statement Code */}
+      {/* Top Announcement Banner */}
       <div className="bg-emerald-900 text-emerald-100 px-4 py-1 text-[11px] flex flex-wrap items-center justify-between gap-2 border-b border-emerald-800">
         <div className="flex items-center gap-2 font-medium">
-          <span className="bg-emerald-800 text-emerald-200 px-1.5 py-0.5 rounded text-[10px] font-mono font-bold tracking-wider">
-            SIH26111
-          </span>
           <span className="font-semibold">{t.sihBannerTitle}</span>
         </div>
         <div className="text-[11px] text-emerald-300 hidden md:flex items-center gap-3">
@@ -250,6 +254,19 @@ export const Navbar: React.FC<NavbarProps> = ({
               )}
             </button>
 
+            {/* Authenticated Farmer Logout */}
+            {onLogout && (
+              <button
+                type="button"
+                onClick={onLogout}
+                title={authenticatedEmail || t.authLogout}
+                className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-rose-50 hover:text-rose-700 hover:border-rose-200 text-xs font-bold text-slate-700 transition-colors cursor-pointer shrink-0"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                <span>{t.authLogout}</span>
+              </button>
+            )}
+
             {/* Mobile menu toggle */}
             <button
               onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
@@ -292,6 +309,25 @@ export const Navbar: React.FC<NavbarProps> = ({
               </button>
             );
           })}
+          {onLogout && (
+            <div className="pt-2 mt-2 border-t border-slate-200 flex items-center justify-between gap-2 px-2">
+              <div className="text-[11px] text-slate-600 truncate">
+                <span className="font-bold text-slate-900 block truncate">{authenticatedName || t.farmerLabel}</span>
+                {authenticatedEmail && <span className="font-mono">{authenticatedEmail}</span>}
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  onLogout();
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-50 text-rose-700 border border-rose-200 text-xs font-bold shrink-0 cursor-pointer"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                <span>{t.authLogout}</span>
+              </button>
+            </div>
+          )}
         </div>
       )}
     </header>

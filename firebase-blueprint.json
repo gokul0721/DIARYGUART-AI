@@ -43,7 +43,16 @@
         },
         "calibration": {
           "type": "object",
-          "description": "Optional soil/silage moisture calibration curve (dryRaw and wetRaw ADC values)."
+          "description": "Optional capacitive probe moisture calibration curve (dryRaw and wetRaw ADC values)."
+        },
+        "calibrationStatus": {
+          "type": "string",
+          "enum": ["calibrated", "uncalibrated"],
+          "description": "Active probe moisture calibration status."
+        },
+        "credentialConfigured": {
+          "type": "boolean",
+          "description": "Non-secret boolean indicating a per-device credential is registered on the server."
         },
         "createdAt": {
           "type": "string",
@@ -152,7 +161,13 @@
           "type": "string",
           "minLength": 10,
           "maxLength": 64,
-          "description": "ISO-8601 measurement timestamp."
+          "description": "ISO-8601 sensor measurement timestamp."
+        },
+        "receivedAt": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 64,
+          "description": "ISO-8601 server ingestion received timestamp."
         },
         "calibrationStatus": {
           "type": "string",
@@ -182,9 +197,115 @@
         "source",
         "createdAt"
       ]
+    },
+    "FarmerProfile": {
+      "title": "Authenticated Farmer Profile",
+      "description": "Private farmer profile and herd metadata owned strictly by the authenticated Firebase UID.",
+      "type": "object",
+      "properties": {
+        "farmerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the farmer."
+        },
+        "fullName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Farmer's full name."
+        },
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 200,
+          "description": "Farmer's authenticated email address."
+        },
+        "phone": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 32,
+          "description": "Optional phone number."
+        },
+        "village": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120,
+          "description": "Optional village or location."
+        },
+        "district": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120,
+          "description": "Optional district."
+        },
+        "state": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120,
+          "description": "Optional state."
+        },
+        "farmName": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120,
+          "description": "Farm display name."
+        },
+        "cattleCount": {
+          "type": "number",
+          "description": "Number of cattle."
+        },
+        "buffaloCount": {
+          "type": "number",
+          "description": "Number of buffaloes."
+        },
+        "dairyType": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120,
+          "description": "Dairy breeds or herd type."
+        },
+        "farmSizeAcres": {
+          "type": "number",
+          "description": "Fodder cultivation land in acres."
+        },
+        "cooperative": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120,
+          "description": "Associated dairy cooperative."
+        },
+        "emergencyContact": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 64,
+          "description": "Optional emergency veterinary contact."
+        },
+        "preferredLanguage": {
+          "type": "string",
+          "enum": ["en", "ta", "hi", "kn", "te", "ml", "pa"],
+          "description": "Preferred application language code."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": ["farmerUid", "fullName", "email", "preferredLanguage", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
+    "/farmers/{farmerUid}": {
+      "schema": { "$ref": "#/entities/FarmerProfile" },
+      "description": "Private farmer profile scoped strictly to request.auth.uid (no cross-farmer reads or listing)."
+    },
     "/devices/{deviceId}": {
       "schema": { "$ref": "#/entities/Device" },
       "description": "Registered ESP32 devices owned by individual farmers."

@@ -135,7 +135,7 @@ export const FarmerReportView: React.FC<FarmerReportViewProps> = ({
                 {t.reportTitle}
               </p>
               <p className="text-[11px] text-slate-500">
-                {t.decisionSupportSentinel} • SIH26111
+                {t.decisionSupportSentinel}
               </p>
             </div>
           </div>
@@ -323,7 +323,7 @@ export const FarmerReportView: React.FC<FarmerReportViewProps> = ({
             {t.footerDisclaimer}
           </p>
           <p className="text-slate-400">
-            Smart India Hackathon • SIH26111 • DairyGuard AI
+            DairyGuard AI
           </p>
         </div>
       </div>

@@ -351,6 +351,8 @@ export interface IoTDeviceRecord {
   lastBatchId?: string | null;
   lastReadingAt?: string | null;
   calibration?: IoTCalibrationConfig | null;
+  calibrationStatus?: 'calibrated' | 'uncalibrated';
+  credentialConfigured?: boolean;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -373,6 +375,7 @@ export interface IoTSensorReading {
   moistureRaw: number;
   moisturePercentage: number | null;
   timestamp: string;
+  receivedAt?: string;
   calibrationStatus: 'calibrated' | 'uncalibrated';
   source: 'esp32_authenticated' | 'demo_simulation';
   createdAt?: unknown;

@@ -19,10 +19,10 @@ export const DIRTY_DOZEN_PAYLOADS = [
     expected: 'PERMISSION_DENIED'
   },
   {
-    name: '3. Unverified email write',
-    auth: { uid: 'farmer-1', token: { email_verified: false } },
-    operation: 'create',
-    path: 'devices/ESP32-001',
+    name: '3. Cross-farmer PII read on /farmers/farmer-1',
+    auth: { uid: 'farmer-2' },
+    operation: 'get',
+    path: 'farmers/farmer-1',
     expected: 'PERMISSION_DENIED'
   },
   {

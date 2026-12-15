@@ -43,8 +43,10 @@ import {
   computeCalibratedMoisture,
   deriveHardwareConnectionState,
   ensureBatchInFirestore,
+  ensureDeviceInFirestore,
   evaluateIoTSensorAlerts,
   isValidIoTId,
+  markDeviceCredentialInFirestore,
   persistVerifiedReadingToFirestore,
   saveDeviceCalibrationInFirestore,
   subscribeToBatchReadings,
@@ -57,15 +59,23 @@ interface IoTSensorMonitoringViewProps {
 }
 
 interface ServerIoTStatus {
+  authenticated?: boolean;
+  devicesCount?: number;
+  batchesCount?: number;
   credentialConfigured: boolean;
-  secretSource: 'env' | 'claimed' | 'none';
   pendingCount: number;
+  devices?: {
+    deviceId: string;
+    credentialConfigured: boolean;
+    calibrationStatus: 'calibrated' | 'uncalibrated';
+  }[];
   latestHeartbeat: {
     deviceId: string;
     batchId: string;
     timestamp: string;
     receivedAt: string;
   } | null;
+  starterTierLimitation?: string;
 }
 
 interface TelemetryChartProps {
@@ -288,11 +298,17 @@ export const IoTSensorMonitoringView: React.FC<IoTSensorMonitoringViewProps> = (
   const [calibrationError, setCalibrationError] = useState<string>('');
   const [isSavingCalibration, setIsSavingCalibration] = useState<boolean>(false);
 
-  // Server Credential Status State
+  // Server Credential & Device Registration State
   const [serverStatus, setServerStatus] = useState<ServerIoTStatus | null>(null);
   const [previewSecretInput, setPreviewSecretInput] = useState<string>('');
   const [credentialFeedback, setCredentialFeedback] = useState<string>('');
   const [credentialError, setCredentialError] = useState<string>('');
+  const [regDeviceId, setRegDeviceId] = useState<string>('ESP32-001');
+  const [regDeviceLabel, setRegDeviceLabel] = useState<string>('');
+  const [regDeviceSecret, setRegDeviceSecret] = useState<string>('');
+  const [regFeedback, setRegFeedback] = useState<string>('');
+  const [regError, setRegError] = useState<string>('');
+  const [isRegisteringDevice, setIsRegisteringDevice] = useState<boolean>(false);
 
   // Gemini Trend Interpretation State
   const [geminiInterpretation, setGeminiInterpretation] = useState<string>('');
@@ -384,9 +400,9 @@ export const IoTSensorMonitoringView: React.FC<IoTSensorMonitoringViewProps> = (
     }
   };
 
-  // Real-time Firestore listeners (strictly gated on authReady + verified user)
+  // Real-time Firestore listeners (strictly gated on authReady + authenticated user UID)
   useEffect(() => {
-    if (!authReady || !user || !user.uid || !user.emailVerified) {
+    if (!authReady || !user || !user.uid) {
       setDevices([]);
       setFirestoreBatches([]);
       setFirestoreReadings([]);
@@ -411,7 +427,7 @@ export const IoTSensorMonitoringView: React.FC<IoTSensorMonitoringViewProps> = (
   }, [authReady, user]);
 
   useEffect(() => {
-    if (!authReady || !user || !user.uid || !user.emailVerified || !isValidIoTId(selectedBatchId)) {
+    if (!authReady || !user || !user.uid || !isValidIoTId(selectedBatchId)) {
       setFirestoreReadings([]);
       return;
     }
@@ -431,7 +447,7 @@ export const IoTSensorMonitoringView: React.FC<IoTSensorMonitoringViewProps> = (
     try {
       const headers: Record<string, string> = {};
       let idToken: string | null = null;
-      if (user && user.emailVerified) {
+      if (user && user.uid) {
         idToken = await user.getIdToken();
         headers['Authorization'] = `Bearer ${idToken}`;
       }
@@ -441,7 +457,7 @@ export const IoTSensorMonitoringView: React.FC<IoTSensorMonitoringViewProps> = (
         const statusData: ServerIoTStatus = await statusRes.json();
         setServerStatus(statusData);
 
-        if (idToken && user?.uid && user.emailVerified && statusData.pendingCount > 0) {
+        if (idToken && user?.uid && statusData.pendingCount > 0) {
           setIsSyncingReadings(true);
           const pendingRes = await fetch('/api/sensors/readings/pending', {
             headers: { Authorization: `Bearer ${idToken}` }
@@ -562,13 +578,88 @@ export const IoTSensorMonitoringView: React.FC<IoTSensorMonitoringViewProps> = (
     e.preventDefault();
     const cleaned = newBatchInput.trim().toUpperCase();
     if (!isValidIoTId(cleaned)) return;
-    if (user?.uid && user.emailVerified && !simulationMode) {
+    if (user?.uid && !simulationMode) {
+      await ensureDeviceInFirestore(user.uid, selectedDeviceId, `ESP32 Silage Probe (${selectedDeviceId})`);
       await ensureBatchInFirestore(user.uid, cleaned, selectedDeviceId, 'Maize Silage');
+      try {
+        const idToken = await user.getIdToken();
+        await fetch('/api/sensors/devices/register', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`
+          },
+          body: JSON.stringify({
+            deviceId: selectedDeviceId,
+            label: activeDeviceRecord?.label || `ESP32 Silage Probe (${selectedDeviceId})`,
+            batchId: cleaned,
+            feedType: 'Maize Silage'
+          })
+        });
+      } catch {
+        // Non-blocking sync
+      }
     }
     setSelectedBatchId(cleaned);
     setNewBatchInput('');
     if (simulationMode) {
       setSimReadings(buildInitialSimulationReadings(cleaned, selectedDeviceId, simCalibration));
+    }
+  };
+
+  const handleRegisterDevice = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setRegError('');
+    setRegFeedback('');
+    if (!user || !user.uid) {
+      setRegError(t.iotSignInPromptTitle);
+      return;
+    }
+
+    const cleanId = regDeviceId.trim();
+    if (!isValidIoTId(cleanId)) {
+      setRegError('Invalid Device ID.');
+      return;
+    }
+    const cleanLabel = regDeviceLabel.trim() || `ESP32 Silage Probe (${cleanId})`;
+    const cleanSecret = regDeviceSecret.trim();
+
+    setIsRegisteringDevice(true);
+    try {
+      const idToken = await user.getIdToken();
+      const res = await fetch('/api/sensors/devices/register', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`
+        },
+        body: JSON.stringify({
+          deviceId: cleanId,
+          label: cleanLabel,
+          deviceSecret: cleanSecret || undefined,
+          batchId: selectedBatchId,
+          feedType: 'Maize Silage'
+        })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to register device');
+      }
+
+      await ensureDeviceInFirestore(user.uid, cleanId, cleanLabel);
+      if (cleanSecret) {
+        await markDeviceCredentialInFirestore(user.uid, cleanId, cleanLabel, true);
+      }
+      await ensureBatchInFirestore(user.uid, selectedBatchId, cleanId, 'Maize Silage');
+
+      setSelectedDeviceId(cleanId);
+      setRegDeviceSecret('');
+      setRegFeedback(`${t.iotDeviceRegisteredSuccess}: ${cleanId}`);
+      await syncPendingServerReadings();
+    } catch (err: any) {
+      setRegError(err?.message || 'Device registration failed');
+    } finally {
+      setIsRegisteringDevice(false);
     }
   };
 
@@ -604,7 +695,7 @@ export const IoTSensorMonitoringView: React.FC<IoTSensorMonitoringViewProps> = (
       return;
     }
 
-    if (!user || !user.emailVerified) {
+    if (!user || !user.uid) {
       setCalibrationError(t.iotSignInPromptTitle);
       return;
     }
@@ -613,6 +704,18 @@ export const IoTSensorMonitoringView: React.FC<IoTSensorMonitoringViewProps> = (
     try {
       const idToken = await user.getIdToken();
       await saveDeviceCalibrationInFirestore(user.uid, selectedDeviceId, dryRaw, wetRaw, 0, 100);
+      await fetch('/api/sensors/devices/register', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`
+        },
+        body: JSON.stringify({
+          deviceId: selectedDeviceId,
+          label: activeDeviceRecord?.label || `ESP32 Silage Probe (${selectedDeviceId})`,
+          batchId: selectedBatchId
+        })
+      });
       const res = await fetch('/api/sensors/calibration', {
         method: 'POST',
         headers: {
@@ -626,6 +729,7 @@ export const IoTSensorMonitoringView: React.FC<IoTSensorMonitoringViewProps> = (
         throw new Error(data.error || 'Calibration sync failed');
       }
       setCalibrationMessage(`${t.iotCalibrationSaved} (${selectedDeviceId})`);
+      await syncPendingServerReadings();
     } catch (err: any) {
       setCalibrationError(err?.message || 'Failed to save calibration');
     } finally {
@@ -637,26 +741,45 @@ export const IoTSensorMonitoringView: React.FC<IoTSensorMonitoringViewProps> = (
     e.preventDefault();
     setCredentialError('');
     setCredentialFeedback('');
-    if (!user || !user.emailVerified) {
+    if (!user || !user.uid) {
       setCredentialError(t.iotSignInPromptTitle);
       return;
     }
     try {
       const idToken = await user.getIdToken();
+      // Ensure device exists on server under farmer account first
+      await fetch('/api/sensors/devices/register', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`
+        },
+        body: JSON.stringify({
+          deviceId: selectedDeviceId,
+          label: activeDeviceRecord?.label || `ESP32 Silage Probe (${selectedDeviceId})`,
+          batchId: selectedBatchId
+        })
+      });
       const res = await fetch('/api/sensors/device-credential', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${idToken}`
         },
-        body: JSON.stringify({ secret: previewSecretInput })
+        body: JSON.stringify({ deviceId: selectedDeviceId, secret: previewSecretInput })
       });
       const data = await res.json();
       if (!res.ok) {
         throw new Error(data.error || 'Failed to save device credential');
       }
+      await markDeviceCredentialInFirestore(
+        user.uid,
+        selectedDeviceId,
+        activeDeviceRecord?.label || `ESP32 Silage Probe (${selectedDeviceId})`,
+        true
+      );
       setPreviewSecretInput('');
-      setCredentialFeedback(t.iotCredentialConfiguredClaimed);
+      setCredentialFeedback(`${t.iotCredentialForDevice} (${selectedDeviceId}) ✓`);
       await syncPendingServerReadings();
     } catch (err: any) {
       setCredentialError(err?.message || 'Failed to save credential');
@@ -1103,10 +1226,43 @@ export const IoTSensorMonitoringView: React.FC<IoTSensorMonitoringViewProps> = (
 
         {/* Probe Moisture Calibration */}
         <form onSubmit={handleSaveCalibration} className="bg-white rounded-xl border border-slate-200 p-5 shadow-2xs space-y-3">
-          <h3 className="font-extrabold text-sm text-slate-900 flex items-center gap-2">
-            <Sliders className="w-4 h-4 text-emerald-600" />
-            <span>{t.iotCalibrationPanelTitle}</span>
-          </h3>
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="font-extrabold text-sm text-slate-900 flex items-center gap-2">
+              <Sliders className="w-4 h-4 text-emerald-600" />
+              <span>{t.iotCalibrationPanelTitle}</span>
+            </h3>
+            <span
+              className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                (simulationMode ? simCalibration : activeDeviceRecord?.calibration)
+                  ? 'bg-emerald-100 text-emerald-800'
+                  : 'bg-amber-100 text-amber-800'
+              }`}
+            >
+              {(simulationMode ? simCalibration : activeDeviceRecord?.calibration)
+                ? t.iotCalibratedStatus
+                : t.iotUncalibratedStatus}
+            </span>
+          </div>
+
+          <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-2.5 leading-snug">
+            {t.iotCapacitiveProbeNotice}
+          </p>
+
+          {(simulationMode ? simCalibration : activeDeviceRecord?.calibration) && (
+            <div className="text-[11px] font-mono text-slate-500 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 space-y-0.5">
+              <div>
+                {t.iotCalibrationDateLabel}:{' '}
+                {new Date(
+                  (simulationMode ? simCalibration : activeDeviceRecord?.calibration)!.calibratedAt
+                ).toLocaleString()}
+              </div>
+              {!simulationMode && activeDeviceRecord?.calibration?.calibratedByUid && (
+                <div className="truncate">
+                  UID: {activeDeviceRecord.calibration.calibratedByUid}
+                </div>
+              )}
+            </div>
+          )}
 
           <div className="grid grid-cols-2 gap-3">
             <div>
@@ -1145,42 +1301,93 @@ export const IoTSensorMonitoringView: React.FC<IoTSensorMonitoringViewProps> = (
           </button>
         </form>
 
-        {/* ESP32 Device Authentication Status */}
+        {/* Per-Farmer Device Registration & Per-Device Credential */}
         <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-2xs space-y-3">
           <h3 className="font-extrabold text-sm text-slate-900 flex items-center gap-2">
             <KeyRound className="w-4 h-4 text-slate-700" />
-            <span>{t.iotCredentialStatusTitle}</span>
+            <span>{t.iotRegisterDeviceTitle}</span>
           </h3>
 
-          <p className="text-xs text-slate-600 leading-relaxed">
-            {serverStatus?.secretSource === 'env'
-              ? t.iotCredentialConfiguredEnv
-              : serverStatus?.secretSource === 'claimed'
-              ? t.iotCredentialConfiguredClaimed
-              : t.iotCredentialNotConfigured}
+          <p className="text-[11px] text-slate-600 leading-relaxed">
+            {t.iotStarterTierNotice}
           </p>
 
-          {serverStatus?.secretSource === 'none' && user?.emailVerified && (
-            <form onSubmit={handleSavePreviewCredential} className="space-y-2 pt-1">
-              <input
-                type="password"
-                value={previewSecretInput}
-                onChange={(e) => setPreviewSecretInput(e.target.value)}
-                placeholder={t.iotSetPreviewSecretPlaceholder}
-                minLength={12}
-                className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-mono"
-              />
-              <button
-                type="submit"
-                className="w-full py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold cursor-pointer"
-              >
-                {t.iotClaimDeviceSecretBtn}
-              </button>
-            </form>
-          )}
+          {user?.uid ? (
+            <>
+              <form onSubmit={handleRegisterDevice} className="space-y-2 border-t border-slate-100 pt-2">
+                <div className="grid grid-cols-2 gap-2">
+                  <input
+                    type="text"
+                    value={regDeviceId}
+                    onChange={(e) => setRegDeviceId(e.target.value)}
+                    placeholder={t.iotDeviceIdPlaceholder}
+                    className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-mono"
+                  />
+                  <input
+                    type="text"
+                    value={regDeviceLabel}
+                    onChange={(e) => setRegDeviceLabel(e.target.value)}
+                    placeholder={t.iotDeviceLabelPlaceholder}
+                    className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
+                  />
+                </div>
+                <input
+                  type="password"
+                  value={regDeviceSecret}
+                  onChange={(e) => setRegDeviceSecret(e.target.value)}
+                  placeholder={t.iotSetPreviewSecretPlaceholder}
+                  minLength={12}
+                  className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-mono"
+                />
+                <button
+                  type="submit"
+                  disabled={isRegisteringDevice}
+                  className="w-full py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
+                >
+                  {t.iotRegisterDeviceBtn}
+                </button>
+                {regError && <p className="text-xs text-rose-600 font-medium">{regError}</p>}
+                {regFeedback && <p className="text-xs text-emerald-700 font-medium">{regFeedback}</p>}
+              </form>
 
-          {credentialError && <p className="text-xs text-rose-600 font-medium">{credentialError}</p>}
-          {credentialFeedback && <p className="text-xs text-emerald-700 font-medium">{credentialFeedback}</p>}
+              <form onSubmit={handleSavePreviewCredential} className="space-y-2 border-t border-slate-100 pt-2">
+                <div className="flex items-center justify-between text-[11px] font-bold text-slate-700">
+                  <span>{t.iotCredentialForDevice}: {selectedDeviceId}</span>
+                  <span
+                    className={
+                      serverStatus?.devices?.find((d) => d.deviceId === selectedDeviceId)?.credentialConfigured ||
+                      activeDeviceRecord?.credentialConfigured
+                        ? 'text-emerald-700'
+                        : 'text-amber-700'
+                    }
+                  >
+                    {serverStatus?.devices?.find((d) => d.deviceId === selectedDeviceId)?.credentialConfigured ||
+                    activeDeviceRecord?.credentialConfigured
+                      ? '✓'
+                      : '○'}
+                  </span>
+                </div>
+                <input
+                  type="password"
+                  value={previewSecretInput}
+                  onChange={(e) => setPreviewSecretInput(e.target.value)}
+                  placeholder={t.iotSetPreviewSecretPlaceholder}
+                  minLength={12}
+                  className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-mono"
+                />
+                <button
+                  type="submit"
+                  className="w-full py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-white text-xs font-bold cursor-pointer"
+                >
+                  {t.iotClaimDeviceSecretBtn}
+                </button>
+                {credentialError && <p className="text-xs text-rose-600 font-medium">{credentialError}</p>}
+                {credentialFeedback && <p className="text-xs text-emerald-700 font-medium">{credentialFeedback}</p>}
+              </form>
+            </>
+          ) : (
+            <p className="text-xs text-amber-700 font-medium">{t.iotSignInPromptTitle}</p>
+          )}
         </div>
       </div>
 
@@ -1221,6 +1428,10 @@ export const IoTSensorMonitoringView: React.FC<IoTSensorMonitoringViewProps> = (
             {geminiInterpretation}
           </div>
         )}
+
+        <p className="text-[11px] text-slate-600 font-medium">
+          {t.iotSafetyNotProvenDisclaimer}
+        </p>
       </div>
 
       {/* Recorded Telemetry Ledger Table */}

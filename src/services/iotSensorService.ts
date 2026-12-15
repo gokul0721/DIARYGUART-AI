@@ -176,12 +176,32 @@ export async function ensureDeviceInFirestore(
         lastBatchId: null,
         lastReadingAt: null,
         calibration: null,
+        calibrationStatus: 'uncalibrated',
+        credentialConfigured: false,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp()
       });
     }
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function markDeviceCredentialInFirestore(
+  ownerUid: string,
+  deviceId: string,
+  label: string,
+  configured: boolean
+): Promise<void> {
+  await ensureDeviceInFirestore(ownerUid, deviceId, label);
+  const path = `devices/${deviceId}`;
+  try {
+    await updateDoc(doc(db, 'devices', deviceId), {
+      credentialConfigured: configured,
+      updatedAt: serverTimestamp()
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
 
@@ -242,6 +262,7 @@ export async function saveDeviceCalibrationInFirestore(
   try {
     await updateDoc(doc(db, 'devices', deviceId), {
       calibration,
+      calibrationStatus: 'calibrated',
       updatedAt: serverTimestamp()
     });
     return calibration;
@@ -282,6 +303,7 @@ export async function persistVerifiedReadingToFirestore(
             ? reading.moisturePercentage
             : null,
         timestamp: String(reading.timestamp).slice(0, 64),
+        receivedAt: String(reading.receivedAt || reading.timestamp).slice(0, 64),
         calibrationStatus: reading.calibrationStatus,
         source: 'esp32_authenticated',
         createdAt: serverTimestamp()

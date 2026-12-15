@@ -4,7 +4,7 @@
  * DairyGuard AI - Comprehensive Farmer Account & Farm Profile
  */
 
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { 
   User, 
   MapPin, 
@@ -20,29 +20,33 @@ import {
   HelpCircle,
   Lock,
   Layers,
-  Sparkles
+  Sparkles,
+  LogOut
 } from 'lucide-react';
 import { FarmerProfile, LanguageCode } from '../types';
 import { useLanguage } from '../locales';
-import { DEFAULT_FARMER_PROFILE, DEMO_FARMER_PROFILE } from '../services/sampleData';
 
 interface FarmerProfileViewProps {
   profile: FarmerProfile;
-  onUpdateProfile: (updated: FarmerProfile) => void;
-  onSwitchToDemo: () => void;
-  onSwitchToReal: () => void;
+  onUpdateProfile: (updated: FarmerProfile) => Promise<void> | void;
+  onLogout?: () => Promise<void> | void;
 }
 
 export const FarmerProfileView: React.FC<FarmerProfileViewProps> = ({
   profile,
   onUpdateProfile,
-  onSwitchToDemo,
-  onSwitchToReal
+  onLogout
 }) => {
   const { t, language, setLanguage } = useLanguage();
   const [formData, setFormData] = useState<FarmerProfile>({ ...profile });
   const [saveSuccess, setSaveSuccess] = useState(false);
+  const [saveError, setSaveError] = useState('');
+  const [isSaving, setIsSaving] = useState(false);
   const [privacyTab, setPrivacyTab] = useState<'profile' | 'privacy'>('profile');
+
+  useEffect(() => {
+    setFormData({ ...profile });
+  }, [profile]);
 
   const handleChange = (field: keyof FarmerProfile, val: any) => {
     setFormData(prev => ({
@@ -51,16 +55,27 @@ export const FarmerProfileView: React.FC<FarmerProfileViewProps> = ({
     }));
   };
 
-  const handleSave = (e: React.FormEvent) => {
+  const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    const total = Number(formData.cattle_count || 0) + Number(formData.buffalo_count || 0);
-    const updated = {
-      ...formData,
-      total_livestock: total
-    };
-    onUpdateProfile(updated);
-    setSaveSuccess(true);
-    setTimeout(() => setSaveSuccess(false), 3000);
+    setSaveError('');
+    setSaveSuccess(false);
+    setIsSaving(true);
+    try {
+      const total = Number(formData.cattle_count || 0) + Number(formData.buffalo_count || 0);
+      const updated: FarmerProfile = {
+        ...formData,
+        farmer_id: profile.farmer_id,
+        total_livestock: total,
+        is_demo_account: false
+      };
+      await onUpdateProfile(updated);
+      setSaveSuccess(true);
+      setTimeout(() => setSaveSuccess(false), 3000);
+    } catch (err: any) {
+      setSaveError(err?.message || t.errorSomethingWentWrong);
+    } finally {
+      setIsSaving(false);
+    }
   };
 
   const handleExportData = () => {
@@ -87,41 +102,32 @@ export const FarmerProfileView: React.FC<FarmerProfileViewProps> = ({
               {formData.farm_name || t.formFarmName}
             </h1>
             <p className="mt-1 text-sm text-emerald-100/90">
-              {t.farmerId || 'Farmer ID'}: <strong className="font-mono text-white">{formData.farmer_id}</strong> • {formData.village}, {formData.district}
+              {t.authAuthenticatedUid}: <strong className="font-mono text-white">{formData.farmer_id}</strong>
+              {[formData.village, formData.district].filter(Boolean).length > 0 && (
+                <span> • {[formData.village, formData.district].filter(Boolean).join(', ')}</span>
+              )}
             </p>
           </div>
 
-          {/* Real vs Demo Mode Toggle */}
-          <div className="shrink-0 bg-white/10 backdrop-blur border border-white/20 p-2.5 rounded-xl text-right">
-            <span className="text-[11px] text-emerald-200 font-semibold block mb-1">
-              {t.accountState}
-            </span>
-            {profile.is_demo_account ? (
-              <div className="flex items-center gap-2">
-                <span className="bg-amber-400 text-slate-900 text-[11px] font-extrabold px-2 py-0.5 rounded">
-                  {t.demoAccount}
-                </span>
+          {/* Authenticated UID Badge & Logout */}
+          <div className="shrink-0 bg-white/10 backdrop-blur border border-white/20 p-3 rounded-xl text-right space-y-1.5">
+            <div className="flex items-center justify-end gap-2">
+              <span className="bg-emerald-400 text-slate-900 text-[11px] font-extrabold px-2 py-0.5 rounded">
+                {t.realAccount}
+              </span>
+              {onLogout && (
                 <button
                   type="button"
-                  onClick={onSwitchToReal}
-                  className="text-xs bg-emerald-600 hover:bg-emerald-700 text-white font-bold px-2.5 py-1 rounded transition-colors cursor-pointer"
+                  onClick={() => onLogout()}
+                  className="inline-flex items-center gap-1 text-xs bg-rose-500 hover:bg-rose-600 text-white font-bold px-2.5 py-1 rounded transition-colors cursor-pointer"
                 >
-                  {t.switchToReal}
+                  <LogOut className="w-3.5 h-3.5" />
+                  <span>{t.authLogout}</span>
                 </button>
-              </div>
-            ) : (
-              <div className="flex items-center gap-2">
-                <span className="bg-emerald-400 text-slate-900 text-[11px] font-extrabold px-2 py-0.5 rounded">
-                  {t.realAccount}
-                </span>
-                <button
-                  type="button"
-                  onClick={onSwitchToDemo}
-                  className="text-xs bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold px-2.5 py-1 rounded transition-colors cursor-pointer"
-                >
-                  {t.switchToDemo}
-                </button>
-              </div>
+              )}
+            </div>
+            {formData.email && (
+              <span className="text-[11px] text-emerald-100 font-mono block">{formData.email}</span>
             )}
           </div>
         </div>
@@ -153,6 +159,13 @@ export const FarmerProfileView: React.FC<FarmerProfileViewProps> = ({
 
       {privacyTab === 'profile' ? (
         <form onSubmit={handleSave} className="space-y-6">
+          {saveError && (
+            <div className="bg-rose-50 border border-rose-300 text-rose-900 p-3.5 rounded-xl flex items-center gap-2 text-xs font-semibold">
+              <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+              <span>{saveError}</span>
+            </div>
+          )}
+
           {saveSuccess && (
             <div className="bg-emerald-50 border border-emerald-300 text-emerald-900 p-3.5 rounded-xl flex items-center gap-2 text-xs font-semibold">
               <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
@@ -190,7 +203,6 @@ export const FarmerProfileView: React.FC<FarmerProfileViewProps> = ({
                   value={formData.mobile_number}
                   onChange={(e) => handleChange('mobile_number', e.target.value)}
                   className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-xs font-medium text-slate-800 focus:ring-2 focus:ring-emerald-500 focus:outline-hidden"
-                  required
                 />
               </div>
 
@@ -201,8 +213,8 @@ export const FarmerProfileView: React.FC<FarmerProfileViewProps> = ({
                 <input
                   type="email"
                   value={formData.email || ''}
-                  onChange={(e) => handleChange('email', e.target.value)}
-                  className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-xs font-medium text-slate-800 focus:ring-2 focus:ring-emerald-500 focus:outline-hidden"
+                  readOnly
+                  className="w-full bg-slate-100 border border-slate-200 rounded-lg px-3 py-2 text-xs font-medium text-slate-600 cursor-not-allowed"
                 />
               </div>
 
@@ -215,7 +227,6 @@ export const FarmerProfileView: React.FC<FarmerProfileViewProps> = ({
                   value={formData.village}
                   onChange={(e) => handleChange('village', e.target.value)}
                   className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-xs font-medium text-slate-800 focus:ring-2 focus:ring-emerald-500 focus:outline-hidden"
-                  required
                 />
               </div>
 
@@ -228,7 +239,6 @@ export const FarmerProfileView: React.FC<FarmerProfileViewProps> = ({
                   value={formData.district}
                   onChange={(e) => handleChange('district', e.target.value)}
                   className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-xs font-medium text-slate-800 focus:ring-2 focus:ring-emerald-500 focus:outline-hidden"
-                  required
                 />
               </div>
 
@@ -241,7 +251,6 @@ export const FarmerProfileView: React.FC<FarmerProfileViewProps> = ({
                   value={formData.state}
                   onChange={(e) => handleChange('state', e.target.value)}
                   className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-xs font-medium text-slate-800 focus:ring-2 focus:ring-emerald-500 focus:outline-hidden"
-                  required
                 />
               </div>
             </div>
@@ -353,7 +362,8 @@ export const FarmerProfileView: React.FC<FarmerProfileViewProps> = ({
           <div className="flex justify-end gap-3">
             <button
               type="submit"
-              className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold px-6 py-2.5 rounded-xl shadow-sm transition-colors text-xs flex items-center gap-2 cursor-pointer"
+              disabled={isSaving}
+              className="bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white font-bold px-6 py-2.5 rounded-xl shadow-sm transition-colors text-xs flex items-center gap-2 cursor-pointer"
             >
               <Save className="w-4 h-4" />
               {t.saveProfileBtn}

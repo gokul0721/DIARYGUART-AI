@@ -1,7 +1,7 @@
 /**
  * @license
  * SPDX-License-Identifier: Apache-2.0
- * DairyGuard AI - Firebase SDK Initialization, Auth Gate & Error Handling
+ * DairyGuard AI - Firebase SDK Initialization, Email/Password Auth Gate & Error Handling
  */
 
 import { useState, useEffect } from 'react';
@@ -12,6 +12,12 @@ import {
   signInWithPopup,
   signOut,
   onAuthStateChanged,
+  createUserWithEmailAndPassword,
+  signInWithEmailAndPassword,
+  sendPasswordResetEmail,
+  updateProfile,
+  setPersistence,
+  browserLocalPersistence,
   User
 } from 'firebase/auth';
 import {
@@ -24,6 +30,14 @@ import firebaseConfig from '../firebase-applet-config.json';
 const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
+
+// Ensure persistent session across browser reloads
+if (typeof window !== 'undefined') {
+  setPersistence(auth, browserLocalPersistence).catch((err) => {
+    console.warn('Firebase Auth persistence notice:', err?.message || err);
+  });
+}
+
 const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
@@ -89,7 +103,74 @@ async function testConnection() {
     }
   }
 }
-testConnection();
+if (typeof window !== 'undefined') {
+  testConnection();
+}
+
+export type AuthErrorTranslationKey =
+  | 'authErrorInvalidCredential'
+  | 'authErrorWrongPassword'
+  | 'authErrorUserNotFound'
+  | 'authErrorEmailInUse'
+  | 'authErrorWeakPassword'
+  | 'authErrorInvalidEmail'
+  | 'authErrorTooManyRequests'
+  | 'authErrorOperationNotAllowed'
+  | 'authErrorNetwork'
+  | 'authErrorGeneric';
+
+export function mapFirebaseAuthErrorToKey(error: unknown): AuthErrorTranslationKey {
+  const code = typeof error === 'object' && error !== null && 'code' in error
+    ? String((error as { code?: unknown }).code || '')
+    : '';
+
+  switch (code) {
+    case 'auth/invalid-credential':
+    case 'auth/invalid-login-credentials':
+      return 'authErrorInvalidCredential';
+    case 'auth/wrong-password':
+      return 'authErrorWrongPassword';
+    case 'auth/user-not-found':
+      return 'authErrorUserNotFound';
+    case 'auth/email-already-in-use':
+      return 'authErrorEmailInUse';
+    case 'auth/weak-password':
+      return 'authErrorWeakPassword';
+    case 'auth/invalid-email':
+      return 'authErrorInvalidEmail';
+    case 'auth/too-many-requests':
+      return 'authErrorTooManyRequests';
+    case 'auth/operation-not-allowed':
+      return 'authErrorOperationNotAllowed';
+    case 'auth/network-request-failed':
+      return 'authErrorNetwork';
+    default:
+      return 'authErrorGeneric';
+  }
+}
+
+export async function registerFarmerWithEmail(params: {
+  fullName: string;
+  email: string;
+  password: string;
+}): Promise<User> {
+  const cleanEmail = params.email.trim();
+  const cleanName = params.fullName.trim().slice(0, 120);
+  const credential = await createUserWithEmailAndPassword(auth, cleanEmail, params.password);
+  if (cleanName) {
+    await updateProfile(credential.user, { displayName: cleanName });
+  }
+  return credential.user;
+}
+
+export async function loginFarmerWithEmail(email: string, password: string): Promise<User> {
+  const credential = await signInWithEmailAndPassword(auth, email.trim(), password);
+  return credential.user;
+}
+
+export async function sendFarmerPasswordReset(email: string): Promise<void> {
+  await sendPasswordResetEmail(auth, email.trim());
+}
 
 export async function signInWithGoogle(): Promise<User> {
   const result = await signInWithPopup(auth, googleProvider);

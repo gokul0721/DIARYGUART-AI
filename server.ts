@@ -8,13 +8,13 @@ import express from 'express';
 import http from 'http';
 import path from 'path';
 import fs from 'fs';
-import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
 import dotenv from 'dotenv';
 import { createServer as createViteServer } from 'vite';
 import { initializeApp as initializeAdminApp, getApps as getAdminApps, getApp as getAdminApp } from 'firebase-admin/app';
 import { getAuth as getAdminAuth } from 'firebase-admin/auth';
+import { IoTServerRegistry } from './server/iotPersistence';
 
 import { 
   DEMO_CASE_1_HEALTHY, 
@@ -716,7 +716,7 @@ CRITICAL RULES:
 });
 
 // ----------------------------------------------------
-// PHASE 4 & PHASE 6: SECURE IOT SENSOR INGESTION & GEMINI TREND ANALYSIS
+// PHASE 1-6: PERSISTENT IOT SENSOR REGISTRY, PER-FARMER AUTH & GEMINI ANALYSIS
 // ----------------------------------------------------
 
 // Initialize Firebase Admin Auth ONLY with projectId for verifyIdToken (works on Starter Tier without IAM)
@@ -736,96 +736,9 @@ const firebaseAdminApp = getAdminApps().length
   : initializeAdminApp(firebaseProjectId ? { projectId: firebaseProjectId } : undefined);
 const adminAuth = getAdminAuth(firebaseAdminApp);
 
-const IOT_ID_REGEX = /^[a-zA-Z0-9_-]{2,64}$/;
-
-interface ServerVerifiedReadingEntry {
-  reading: IoTSensorReading;
-  receivedAt: string;
-  syncedByUids: Set<string>;
-}
-
-interface ClaimedSecretRecord {
-  salt: string;
-  hash: Buffer;
-}
-
-let claimedDeviceCredential: ClaimedSecretRecord | null = null;
-const deviceCalibrationLedger = new Map<string, IoTCalibrationConfig>();
-const verifiedReadingsStore: ServerVerifiedReadingEntry[] = [];
-const deviceHeartbeatStore = new Map<string, { deviceId: string; batchId: string; timestamp: string; receivedAt: string }>();
-
-function getDeviceSecretSource(): 'env' | 'claimed' | 'none' {
-  const envSecret = process.env.IOT_DEVICE_SECRET?.trim();
-  if (envSecret && envSecret.length >= 8) return 'env';
-  if (claimedDeviceCredential) return 'claimed';
-  return 'none';
-}
-
-function verifyDeviceCredentialHeader(req: express.Request): { ok: boolean; reason?: string; status?: number } {
-  const source = getDeviceSecretSource();
-  if (source === 'none') {
-    return {
-      ok: false,
-      status: 503,
-      reason: 'Server device credential not configured. Set IOT_DEVICE_SECRET or configure a preview device credential.'
-    };
-  }
-
-  const authHeader = req.headers.authorization;
-  const xSecret = req.headers['x-device-secret'];
-  let candidate = '';
-
-  if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
-    candidate = authHeader.slice(7).trim();
-  } else if (typeof xSecret === 'string') {
-    candidate = xSecret.trim();
-  }
-
-  if (!candidate) {
-    return { ok: false, status: 401, reason: 'Missing device authentication credential.' };
-  }
-
-  if (source === 'env') {
-    const expected = process.env.IOT_DEVICE_SECRET!.trim();
-    const expectedHash = crypto.createHash('sha256').update(expected).digest();
-    const candidateHash = crypto.createHash('sha256').update(candidate).digest();
-    if (!crypto.timingSafeEqual(expectedHash, candidateHash)) {
-      return { ok: false, status: 401, reason: 'Invalid device credential.' };
-    }
-    return { ok: true };
-  }
-
-  // Claimed preview credential verification using scrypt + timingSafeEqual
-  if (!claimedDeviceCredential) {
-    return { ok: false, status: 401, reason: 'Invalid device credential.' };
-  }
-  const derived = crypto.scryptSync(candidate, claimedDeviceCredential.salt, 64);
-  if (derived.length !== claimedDeviceCredential.hash.length || !crypto.timingSafeEqual(derived, claimedDeviceCredential.hash)) {
-    return { ok: false, status: 401, reason: 'Invalid device credential.' };
-  }
-  return { ok: true };
-}
-
-function computeServerCalibratedMoisture(
-  moistureRaw: number,
-  calibration?: IoTCalibrationConfig | null
-): { moisturePercentage: number | null; calibrationStatus: 'calibrated' | 'uncalibrated' } {
-  if (
-    !calibration ||
-    typeof calibration.dryRaw !== 'number' ||
-    typeof calibration.wetRaw !== 'number' ||
-    calibration.dryRaw === calibration.wetRaw
-  ) {
-    return { moisturePercentage: null, calibrationStatus: 'uncalibrated' };
-  }
-
-  const minPct = typeof calibration.minPct === 'number' ? calibration.minPct : 0;
-  const maxPct = typeof calibration.maxPct === 'number' ? calibration.maxPct : 100;
-  const ratio = (moistureRaw - calibration.dryRaw) / (calibration.wetRaw - calibration.dryRaw);
-  const rawPct = minPct + ratio * (maxPct - minPct);
-  const clamped = Math.max(0, Math.min(100, Number(rawPct.toFixed(1))));
-  return { moisturePercentage: clamped, calibrationStatus: 'calibrated' };
-}
+// Persistent server-side IoT device/batch/calibration & verified pending-sync store
+// (Stores ONLY scrypt hashes & telemetry — never raw device secrets; Client SDK handles Firestore persistence on Starter Tier)
+const iotRegistry = new IoTServerRegistry();
 
 async function requireFirebaseUser(
   req: express.Request,
@@ -844,202 +757,232 @@ async function requireFirebaseUser(
       return;
     }
     const decoded = await adminAuth.verifyIdToken(idToken);
-    if (!decoded.email_verified) {
-      res.status(403).json({ error: 'A verified farmer email account is required.' });
+    if (!decoded.uid || decoded.firebase?.sign_in_provider === 'anonymous') {
+      res.status(403).json({ error: 'An authenticated farmer account is required.' });
       return;
     }
     (req as any).firebaseUser = decoded;
     next();
-  } catch (err: any) {
+  } catch {
     res.status(401).json({ error: 'Invalid or expired Firebase authentication token.' });
+  }
+}
+
+async function resolveOptionalFirebaseUid(req: express.Request): Promise<string | null> {
+  const authHeader = req.headers.authorization;
+  if (typeof authHeader !== 'string' || !authHeader.startsWith('Bearer ')) {
+    return null;
+  }
+  try {
+    const decoded = await adminAuth.verifyIdToken(authHeader.slice(7).trim());
+    if (!decoded.uid || decoded.firebase?.sign_in_provider === 'anonymous') {
+      return null;
+    }
+    return decoded.uid;
+  } catch {
+    return null;
   }
 }
 
 // POST /api/sensors/readings — Authenticated ESP32 Hardware Ingestion Endpoint
 app.post('/api/sensors/readings', (req, res) => {
-  const authCheck = verifyDeviceCredentialHeader(req);
-  if (!authCheck.ok) {
-    res.status(authCheck.status || 401).json({ error: authCheck.reason });
-    return;
+  const authHeader = req.headers.authorization;
+  const xSecret = req.headers['x-device-secret'];
+  let deviceSecretCandidate = '';
+
+  if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
+    deviceSecretCandidate = authHeader.slice(7).trim();
+  } else if (typeof xSecret === 'string') {
+    deviceSecretCandidate = xSecret.trim();
   }
 
-  const body = req.body;
-  if (!body || typeof body !== 'object') {
-    res.status(400).json({ error: 'JSON request body is required.' });
-    return;
-  }
+  const scopedEnvSecret =
+    process.env.IOT_DEVICE_SECRET?.trim() && process.env.IOT_OWNER_UID?.trim()
+      ? {
+          secret: process.env.IOT_DEVICE_SECRET.trim(),
+          ownerUid: process.env.IOT_OWNER_UID.trim()
+        }
+      : null;
 
-  const { deviceId, batchId, temperatureC, moistureRaw, timestamp } = body;
-
-  if (typeof deviceId !== 'string' || !IOT_ID_REGEX.test(deviceId.trim())) {
-    res.status(400).json({ error: 'Invalid deviceId. Expected alphanumeric/underscore/hyphen string (2-64 chars).' });
-    return;
-  }
-  if (typeof batchId !== 'string' || !IOT_ID_REGEX.test(batchId.trim())) {
-    res.status(400).json({ error: 'Invalid batchId. Expected alphanumeric/underscore/hyphen string (2-64 chars).' });
-    return;
-  }
-  if (typeof temperatureC !== 'number' || !Number.isFinite(temperatureC) || temperatureC < -20 || temperatureC > 100) {
-    res.status(400).json({ error: 'Invalid temperatureC. Must be a finite number between -20 and 100 °C.' });
-    return;
-  }
-  if (typeof moistureRaw !== 'number' || !Number.isFinite(moistureRaw) || moistureRaw < 0 || moistureRaw > 10000) {
-    res.status(400).json({ error: 'Invalid moistureRaw. Must be a finite number between 0 and 10000.' });
-    return;
-  }
-  if (typeof timestamp !== 'string' || timestamp.trim().length < 10 || timestamp.trim().length > 64 || Number.isNaN(Date.parse(timestamp))) {
-    res.status(400).json({ error: 'Invalid timestamp. Must be a valid ISO-8601 timestamp string.' });
-    return;
-  }
-
-  const cleanDeviceId = deviceId.trim();
-  const cleanBatchId = batchId.trim();
-  const normalizedTimestamp = new Date(Date.parse(timestamp)).toISOString();
-
-  const calibration = deviceCalibrationLedger.get(cleanDeviceId) || null;
-  const { moisturePercentage, calibrationStatus } = computeServerCalibratedMoisture(moistureRaw, calibration);
-
-  const readingId = `R-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
-  const reading: IoTSensorReading = {
-    readingId,
-    deviceId: cleanDeviceId,
-    batchId: cleanBatchId,
-    temperatureC: Number(temperatureC.toFixed(2)),
-    moistureRaw: Math.round(moistureRaw),
-    moisturePercentage,
-    timestamp: normalizedTimestamp,
-    calibrationStatus,
-    source: 'esp32_authenticated'
-  };
-
-  verifiedReadingsStore.unshift({
-    reading,
-    receivedAt: new Date().toISOString(),
-    syncedByUids: new Set<string>()
+  const result = iotRegistry.ingestReading({
+    body: req.body,
+    deviceSecretCandidate,
+    scopedEnvSecret
   });
-  if (verifiedReadingsStore.length > 500) {
-    verifiedReadingsStore.length = 500;
-  }
 
-  deviceHeartbeatStore.set(cleanDeviceId, {
-    deviceId: cleanDeviceId,
-    batchId: cleanBatchId,
-    timestamp: normalizedTimestamp,
-    receivedAt: new Date().toISOString()
-  });
+  if (!result.ok) {
+    res.status(result.status).json({ error: result.error });
+    return;
+  }
 
   res.status(201).json({
     status: 'accepted',
-    reading,
-    calibrationStatus,
-    message: 'Authenticated ESP32 sensor reading accepted and queued for Firestore persistence.'
+    reading: result.reading,
+    calibrationStatus: result.reading.calibrationStatus,
+    message:
+      'Authenticated ESP32 sensor reading accepted and queued for authenticated farmer Cloud Firestore persistence.'
   });
 });
 
-// GET /api/sensors/status — Non-secret server credential & device heartbeat status
+// GET /api/sensors/status — Non-secret farmer-scoped IoT registry & heartbeat summary
 app.get('/api/sensors/status', async (req, res) => {
-  let uid: string | null = null;
-  const authHeader = req.headers.authorization;
-  if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
-    try {
-      const decoded = await adminAuth.verifyIdToken(authHeader.slice(7).trim());
-      if (decoded.email_verified) uid = decoded.uid;
-    } catch {
-      uid = null;
+  const uid = await resolveOptionalFirebaseUid(req);
+  res.json(iotRegistry.getStatusSummary(uid));
+});
+
+// GET /api/sensors/devices — List devices owned by authenticated farmer
+app.get('/api/sensors/devices', requireFirebaseUser, (req, res) => {
+  const uid = (req as any).firebaseUser.uid as string;
+  res.json({
+    devices: iotRegistry.listDevicesForOwner(uid),
+    batches: iotRegistry.listBatchesForOwner(uid)
+  });
+});
+
+// POST /api/sensors/devices/register — Register or update device owned by authenticated farmer
+app.post('/api/sensors/devices/register', requireFirebaseUser, (req, res) => {
+  const uid = (req as any).firebaseUser.uid as string;
+  const { deviceId, label, deviceSecret, calibration, batchId, feedType } = req.body || {};
+
+  const devResult = iotRegistry.registerDevice({
+    ownerUid: uid,
+    deviceId,
+    label,
+    deviceSecret,
+    calibration
+  });
+  if (!devResult.ok) {
+    res.status(devResult.status).json({ error: devResult.error });
+    return;
+  }
+
+  let registeredBatch = null;
+  if (typeof batchId === 'string' && batchId.trim()) {
+    const batchRes = iotRegistry.registerBatch({
+      ownerUid: uid,
+      batchId: batchId.trim(),
+      deviceId: devResult.device.deviceId,
+      feedType
+    });
+    if (!batchRes.ok) {
+      res.status(batchRes.status).json({ error: batchRes.error });
+      return;
+    }
+    registeredBatch = batchRes.batch;
+  }
+
+  res.status(201).json({
+    status: 'registered',
+    device: devResult.device,
+    batch: registeredBatch
+  });
+});
+
+// POST /api/sensors/batches/register — Register & link a silage batch to farmer's ESP32 device
+app.post('/api/sensors/batches/register', requireFirebaseUser, (req, res) => {
+  const uid = (req as any).firebaseUser.uid as string;
+  const { batchId, deviceId, feedType } = req.body || {};
+
+  const result = iotRegistry.registerBatch({
+    ownerUid: uid,
+    batchId,
+    deviceId,
+    feedType
+  });
+
+  if (!result.ok) {
+    res.status(result.status).json({ error: result.error });
+    return;
+  }
+
+  res.status(201).json({
+    status: 'registered',
+    batch: result.batch
+  });
+});
+
+// GET /api/sensors/batches/:batchId/readings — Batch-specific latest reading & history (owner-verified)
+app.get('/api/sensors/batches/:batchId/readings', requireFirebaseUser, (req, res) => {
+  const uid = (req as any).firebaseUser.uid as string;
+  const result = iotRegistry.getBatchReadingsForOwner(uid, req.params.batchId);
+
+  if (!result.ok) {
+    res.status(result.status).json({ error: result.error });
+    return;
+  }
+
+  res.json({
+    batch: result.batch,
+    latestReading: result.latestReading,
+    readings: result.readings,
+    count: result.readings.length
+  });
+});
+
+// POST /api/sensors/device-credential — Set or rotate per-device credential for farmer's registered ESP32
+app.post('/api/sensors/device-credential', requireFirebaseUser, (req, res) => {
+  const uid = (req as any).firebaseUser.uid as string;
+  const { deviceId, secret } = req.body || {};
+
+  let targetDeviceId = typeof deviceId === 'string' ? deviceId.trim() : '';
+  if (!targetDeviceId) {
+    const owned = iotRegistry.listDevicesForOwner(uid);
+    if (owned.length === 1) {
+      targetDeviceId = owned[0].deviceId;
+    } else {
+      res.status(400).json({ error: 'deviceId is required to configure a per-device ESP32 credential.' });
+      return;
     }
   }
 
-  const secretSource = getDeviceSecretSource();
-  const pendingCount = uid
-    ? verifiedReadingsStore.filter(entry => !entry.syncedByUids.has(uid!)).length
-    : verifiedReadingsStore.length;
-
-  const latestHeartbeat = Array.from(deviceHeartbeatStore.values()).sort(
-    (a, b) => Date.parse(b.receivedAt) - Date.parse(a.receivedAt)
-  )[0] || null;
-
-  res.json({
-    credentialConfigured: secretSource !== 'none',
-    secretSource,
-    pendingCount,
-    latestHeartbeat
+  const result = iotRegistry.setDeviceCredential({
+    ownerUid: uid,
+    deviceId: targetDeviceId,
+    secret
   });
-});
 
-// POST /api/sensors/device-credential — Authenticated preview claim when IOT_DEVICE_SECRET env is unset
-app.post('/api/sensors/device-credential', requireFirebaseUser, (req, res) => {
-  if (getDeviceSecretSource() === 'env') {
-    res.status(409).json({
-      error: 'IOT_DEVICE_SECRET environment secret is already configured and takes precedence.'
-    });
+  if (!result.ok) {
+    res.status(result.status).json({ error: result.error });
     return;
   }
-
-  const secret = typeof req.body?.secret === 'string' ? req.body.secret.trim() : '';
-  if (secret.length < 12 || secret.length > 128) {
-    res.status(400).json({ error: 'Device secret must be between 12 and 128 characters.' });
-    return;
-  }
-
-  const salt = crypto.randomBytes(16).toString('hex');
-  const hash = crypto.scryptSync(secret, salt, 64);
-  claimedDeviceCredential = { salt, hash };
 
   res.status(201).json({
     status: 'configured',
-    secretSource: 'claimed'
+    device: result.device
   });
 });
 
-// POST /api/sensors/calibration — Register device moisture calibration on server ledger
+// POST /api/sensors/calibration — Persist moisture calibration on server registry (owner-verified)
 app.post('/api/sensors/calibration', requireFirebaseUser, (req, res) => {
   const uid = (req as any).firebaseUser.uid as string;
   const { deviceId, dryRaw, wetRaw, minPct = 0, maxPct = 100 } = req.body || {};
 
-  if (typeof deviceId !== 'string' || !IOT_ID_REGEX.test(deviceId.trim())) {
-    res.status(400).json({ error: 'Invalid deviceId.' });
-    return;
-  }
-  if (
-    typeof dryRaw !== 'number' || typeof wetRaw !== 'number' ||
-    !Number.isFinite(dryRaw) || !Number.isFinite(wetRaw) ||
-    dryRaw < 0 || dryRaw > 10000 || wetRaw < 0 || wetRaw > 10000 || dryRaw === wetRaw
-  ) {
-    res.status(400).json({ error: 'dryRaw and wetRaw must be distinct numbers between 0 and 10000.' });
-    return;
-  }
-  if (
-    typeof minPct !== 'number' || typeof maxPct !== 'number' ||
-    !Number.isFinite(minPct) || !Number.isFinite(maxPct) ||
-    minPct < 0 || maxPct > 100 || minPct >= maxPct
-  ) {
-    res.status(400).json({ error: 'minPct and maxPct must be valid percentages with minPct < maxPct.' });
-    return;
-  }
-
-  const cleanDeviceId = deviceId.trim();
-  const calibration: IoTCalibrationConfig = {
+  const result = iotRegistry.saveCalibration({
+    ownerUid: uid,
+    deviceId,
     dryRaw,
     wetRaw,
     minPct,
-    maxPct,
-    calibratedAt: new Date().toISOString(),
-    calibratedByUid: uid
-  };
-  deviceCalibrationLedger.set(cleanDeviceId, calibration);
+    maxPct
+  });
 
-  res.json({ status: 'saved', deviceId: cleanDeviceId, calibration });
+  if (!result.ok) {
+    res.status(result.status).json({ error: result.error });
+    return;
+  }
+
+  res.json({
+    status: 'saved',
+    deviceId: result.device.deviceId,
+    calibration: result.calibration,
+    calibrationStatus: result.device.calibrationStatus
+  });
 });
 
-// GET /api/sensors/readings/pending — Authenticated farmer retrieves verified ESP32 readings to commit to Firestore
+// GET /api/sensors/readings/pending — Authenticated farmer retrieves verified ESP32 readings owned by them
 app.get('/api/sensors/readings/pending', requireFirebaseUser, (req, res) => {
   const uid = (req as any).firebaseUser.uid as string;
-  const pending = verifiedReadingsStore
-    .filter(entry => !entry.syncedByUids.has(uid))
-    .slice(0, 100)
-    .map(entry => entry.reading);
-
-  res.json({ readings: pending });
+  res.json({ readings: iotRegistry.getPendingReadingsForOwner(uid) });
 });
 
 // POST /api/sensors/readings/ack — Mark verified ESP32 readings as persisted to farmer's Firestore
@@ -1050,14 +993,8 @@ app.post('/api/sensors/readings/ack', requireFirebaseUser, (req, res) => {
     res.status(400).json({ error: 'readingIds array is required.' });
     return;
   }
-  const idSet = new Set(readingIds.filter((id): id is string => typeof id === 'string'));
-  let ackCount = 0;
-  for (const entry of verifiedReadingsStore) {
-    if (idSet.has(entry.reading.readingId)) {
-      entry.syncedByUids.add(uid);
-      ackCount++;
-    }
-  }
+  const cleanIds = readingIds.filter((id): id is string => typeof id === 'string');
+  const ackCount = iotRegistry.acknowledgeReadingsForOwner(uid, cleanIds);
   res.json({ status: 'acknowledged', ackCount });
 });
 
@@ -1066,8 +1003,22 @@ app.post('/api/sensors/interpret', async (req, res) => {
   try {
     const { batchId, deviceId, connectionState, readings, language = 'en' } = req.body || {};
 
-    if (!Array.isArray(readings) || readings.length === 0) {
-      res.status(400).json({ error: 'At least one actual sensor reading is required for trend interpretation.' });
+    let targetReadings: any[] = Array.isArray(readings) ? readings : [];
+    if (targetReadings.length === 0 && typeof batchId === 'string' && batchId.trim()) {
+      const uid = await resolveOptionalFirebaseUid(req);
+      if (uid) {
+        const stored = iotRegistry.getBatchReadingsForOwner(uid, batchId.trim());
+        if (stored.ok) {
+          targetReadings = stored.readings;
+        } else if (stored.status === 403) {
+          res.status(403).json({ error: stored.error });
+          return;
+        }
+      }
+    }
+
+    if (targetReadings.length === 0) {
+      res.status(400).json({ error: 'At least one stored or recorded sensor reading is required for trend interpretation.' });
       return;
     }
 
@@ -1088,11 +1039,14 @@ app.post('/api/sensors/interpret', async (req, res) => {
     };
     const targetLanguageName = languageNames[lang] || 'English';
 
-    const sanitizedReadings = readings.slice(0, 30).map((r: any) => ({
+    const sanitizedReadings = targetReadings.slice(0, 30).map((r: any) => ({
       timestamp: typeof r?.timestamp === 'string' ? r.timestamp.slice(0, 64) : '',
       temperatureC: typeof r?.temperatureC === 'number' ? r.temperatureC : null,
       moistureRaw: typeof r?.moistureRaw === 'number' ? r.moistureRaw : null,
-      moisturePercentage: typeof r?.moisturePercentage === 'number' ? r.moisturePercentage : null,
+      moisturePercentage:
+        r?.calibrationStatus === 'calibrated' && typeof r?.moisturePercentage === 'number'
+          ? r.moisturePercentage
+          : null,
       calibrationStatus: r?.calibrationStatus === 'calibrated' ? 'calibrated' : 'uncalibrated',
       source: r?.source === 'esp32_authenticated' ? 'esp32_authenticated' : 'demo_simulation'
     }));
@@ -1101,18 +1055,18 @@ app.post('/api/sensors/interpret', async (req, res) => {
 STRICT SCIENTIFIC GROUNDING RULES:
 1. Respond ONLY in ${targetLanguageName} (${lang}). Preserve exact numerical values, units (°C, %, ADC), device IDs, and batch IDs.
 2. Analyze ONLY the sensor readings provided in the input JSON.
-3. NEVER invent, extrapolate, or fabricate measurements that are not present in the input.
-4. If calibrationStatus is "uncalibrated" or moisturePercentage is null, explicitly state that calibrated moisture percentage is unavailable until probe calibration is performed — NEVER invent or guess a moisture percentage from moistureRaw.
-5. NEVER issue laboratory-confirmed quality classifications or claim mycotoxin safety; clearly recommend laboratory testing or physical inspection if temperature > 28°C (warning) or > 33°C (critical heating) or moisture is outside 55-72%.
-6. If source is "demo_simulation", remind the farmer that these trends reflect simulation preview data rather than live hardware.`;
+3. NEVER invent, extrapolate, or generate missing measurements that are not present in the input.
+4. If calibrationStatus is "uncalibrated" or moisturePercentage is null, explicitly state that calibrated moisture percentage is unavailable until probe calibration is performed — NEVER infer or estimate moisture % from moistureRaw ADC values.
+5. NEVER claim that temperature and moisture readings alone prove silage is safe for livestock, and NEVER issue laboratory-confirmed quality classifications. Always state that capacitive moisture probes require validation for silage material and do not replace laboratory dry-matter, pH, or mycotoxin testing.
+6. If source is "demo_simulation", clearly remind the farmer that these trends reflect simulation preview data rather than live hardware.`;
 
     const prompt = `Interpret the actual recorded sensor telemetry trends for silage batch "${String(batchId || 'DG-001')}" from probe "${String(deviceId || 'ESP32-001')}" (mode: ${String(connectionState || 'unknown')}):
 ${JSON.stringify(sanitizedReadings, null, 2)}
 
 Provide a concise structured summary covering:
-1) Temperature trend & aerobic heating risk
-2) Moisture status (strictly respecting calibrationStatus)
-3) Practical farmer next steps & screening disclaimer.`;
+1) Temperature trend & aerobic heating indicators
+2) Moisture status (strictly respecting calibrationStatus; include capacitive probe limitation for silage)
+3) Practical next steps & mandatory disclaimer that temperature and moisture alone do not prove silage safety.`;
 
     const interaction = await geminiAi.interactions.create({
       model: 'gemini-4-hydrogen',
@@ -1165,6 +1119,7 @@ async function startServer() {
             '**/node_modules/**',
             '**/.git/**',
             '**/dist/**',
+            '**/.dairyguard-data/**',
             '**/*.log',
             '**/tmp/**',
             '**/temp/**',

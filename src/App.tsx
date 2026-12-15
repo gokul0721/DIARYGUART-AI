@@ -25,6 +25,13 @@ import { FarmInsightsView } from './components/FarmInsightsView';
 import { MultimodalAdvisoryView } from './components/MultimodalAdvisoryView';
 import { IoTSensorMonitoringView } from './components/IoTSensorMonitoringView';
 import { FirestoreErrorBoundary } from './components/FirestoreErrorBoundary';
+import { AuthPortalView } from './components/AuthPortalView';
+import { useFirebaseAuth, signOutFirebase } from './firebase';
+import {
+  buildDefaultFarmerProfileFromUser,
+  loadFarmerProfileFromFirestore,
+  saveFarmerProfileToFirestore
+} from './services/farmerAuthService';
 
 import { 
   DEMO_CASE_1_HEALTHY, 
@@ -35,7 +42,6 @@ import {
   INITIAL_ALERTS,
   INITIAL_LAB_REFERRALS,
   DEFAULT_FARMER_PROFILE,
-  DEMO_FARMER_PROFILE,
   INITIAL_ANIMALS,
   INITIAL_ANIMAL_OBSERVATIONS,
   INITIAL_DUNG_OBSERVATIONS
@@ -54,6 +60,7 @@ import {
 import { useLanguage } from './locales';
 
 export default function App() {
+  const { user, authReady } = useFirebaseAuth();
   const [currentTab, setCurrentTab] = useState<string>('dashboard');
   const { language, setLanguage, t } = useLanguage();
   const [isOnline, setIsOnline] = useState<boolean>(true);
@@ -82,8 +89,38 @@ export default function App() {
   // Offline Sync Queue
   const [offlineQueue, setOfflineQueue] = useState<QualityAssessment[]>([]);
 
-  // Fetch initial data from server if online
+  // Hydrate authenticated farmer profile strictly from UID-scoped Firestore record
   useEffect(() => {
+    if (!authReady) return;
+    if (!user) {
+      setCurrentTab('dashboard');
+      setActiveDemoCaseNumber(null);
+      setSelectedTestForReport(null);
+      setFarmerProfile(DEFAULT_FARMER_PROFILE);
+      return;
+    }
+
+    let cancelled = false;
+    setFarmerProfile(buildDefaultFarmerProfileFromUser(user, language));
+
+    loadFarmerProfileFromFirestore(user, language)
+      .then((loaded) => {
+        if (!cancelled) {
+          setFarmerProfile(loaded);
+        }
+      })
+      .catch((err) => {
+        console.warn('Farmer profile Firestore sync warning:', err);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [authReady, user]);
+
+  // Fetch initial non-PII diagnostic ledger & herd templates once authenticated
+  useEffect(() => {
+    if (!authReady || !user) return;
     fetch('/api/history')
       .then(res => res.json())
       .then(data => {
@@ -94,20 +131,13 @@ export default function App() {
         // Local mode fallback
       });
 
-    fetch('/api/farmer-profile')
-      .then(res => res.json())
-      .then(data => {
-        if (data && data.farmer_id) setFarmerProfile(data);
-      })
-      .catch(() => {});
-
     fetch('/api/animals')
       .then(res => res.json())
       .then(data => {
         if (data && Array.isArray(data) && data.length > 0) setAnimals(data);
       })
       .catch(() => {});
-  }, []);
+  }, [authReady, user]);
 
   // Demo Case Selector
   const handleSelectDemoCase = (caseNum: 1 | 2 | 3 | 4) => {
@@ -280,9 +310,29 @@ export default function App() {
     }));
   };
 
-  // Update Farmer Profile
-  const handleUpdateFarmerProfile = (updated: FarmerProfile) => {
-    setFarmerProfile(updated);
+  // Update Farmer Profile (UID-bound in Firestore)
+  const handleUpdateFarmerProfile = async (updated: FarmerProfile) => {
+    if (!user) return;
+    const saved = await saveFarmerProfileToFirestore(
+      user.uid,
+      {
+        ...updated,
+        farmer_id: user.uid,
+        email: user.email || updated.email,
+        is_demo_account: false
+      },
+      language
+    );
+    setFarmerProfile(saved);
+  };
+
+  // Sign out authenticated farmer and clear user-scoped session state
+  const handleLogout = async () => {
+    await signOutFirebase();
+    setCurrentTab('dashboard');
+    setActiveDemoCaseNumber(null);
+    setSelectedTestForReport(null);
+    setFarmerProfile(DEFAULT_FARMER_PROFILE);
   };
 
   // Resolve Alert
@@ -309,9 +359,25 @@ export default function App() {
     }
   };
 
+  if (!authReady) {
+    return (
+      <div className="min-h-screen bg-slate-100 flex items-center justify-center p-6">
+        <div className="bg-white rounded-2xl border border-slate-200 shadow-sm px-8 py-7 text-center space-y-3 max-w-sm w-full">
+          <div className="w-10 h-10 rounded-full border-4 border-emerald-200 border-t-emerald-600 animate-spin mx-auto" />
+          <p className="text-sm font-bold text-slate-800">{t.authRestoringSession}</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (!user) {
+    return <AuthPortalView onProfileReady={(p) => setFarmerProfile(p)} />;
+  }
+
   return (
+    <FirestoreErrorBoundary>
     <div className="min-h-screen bg-slate-100/70 text-slate-900 font-sans flex flex-col">
-      {/* Top SIH Demo Switcher */}
+      {/* Top Case Navigation */}
       <DemoCaseBar 
         language={language}
         onSelectCase={handleSelectDemoCase}
@@ -332,6 +398,9 @@ export default function App() {
         offlineQueuedCount={offlineQueue.length}
         onSyncOfflineData={handleSyncOfflineData}
         alertsCount={alerts.filter(a => a.status === 'active').length}
+        authenticatedEmail={user.email}
+        authenticatedName={farmerProfile.farmer_name || user.displayName}
+        onLogout={handleLogout}
       />
 
       {/* Main Viewport Router */}
@@ -468,8 +537,7 @@ export default function App() {
           <FarmerProfileView
             profile={farmerProfile}
             onUpdateProfile={handleUpdateFarmerProfile}
-            onSwitchToDemo={() => setFarmerProfile(DEMO_FARMER_PROFILE)}
-            onSwitchToReal={() => setFarmerProfile(DEFAULT_FARMER_PROFILE)}
+            onLogout={handleLogout}
           />
         )}
 
@@ -545,5 +613,6 @@ export default function App() {
         </div>
       </footer>
     </div>
+    </FirestoreErrorBoundary>
   );
 }

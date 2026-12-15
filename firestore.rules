@@ -15,10 +15,6 @@ service cloud.firestore {
       return request.auth != null;
     }
 
-    function isVerifiedUser() {
-      return isSignedIn() && request.auth.token.email_verified == true;
-    }
-
     function incoming() {
       return request.resource.data;
     }
@@ -38,6 +34,34 @@ service cloud.firestore {
     // --------------------------------------------------------
     // Validation Blueprints
     // --------------------------------------------------------
+    function isValidFarmerProfile(data, farmerUid) {
+      return data.keys().hasAll(['farmerUid', 'fullName', 'email', 'preferredLanguage', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'farmerUid', 'fullName', 'email', 'phone', 'village', 'district', 'state',
+          'farmName', 'cattleCount', 'buffaloCount', 'dairyType', 'farmSizeAcres',
+          'cooperative', 'emergencyContact', 'preferredLanguage', 'createdAt', 'updatedAt'
+        ])
+        && data.farmerUid == farmerUid
+        && data.farmerUid == request.auth.uid
+        && isValidId(data.farmerUid)
+        && data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 120
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && (!('phone' in data) || (data.phone is string && data.phone.size() <= 32))
+        && (!('village' in data) || (data.village is string && data.village.size() <= 120))
+        && (!('district' in data) || (data.district is string && data.district.size() <= 120))
+        && (!('state' in data) || (data.state is string && data.state.size() <= 120))
+        && (!('farmName' in data) || (data.farmName is string && data.farmName.size() <= 120))
+        && (!('cattleCount' in data) || (data.cattleCount is number && data.cattleCount >= 0 && data.cattleCount <= 100000))
+        && (!('buffaloCount' in data) || (data.buffaloCount is number && data.buffaloCount >= 0 && data.buffaloCount <= 100000))
+        && (!('dairyType' in data) || (data.dairyType is string && data.dairyType.size() <= 120))
+        && (!('farmSizeAcres' in data) || (data.farmSizeAcres is number && data.farmSizeAcres >= 0 && data.farmSizeAcres <= 100000))
+        && (!('cooperative' in data) || (data.cooperative is string && data.cooperative.size() <= 120))
+        && (!('emergencyContact' in data) || (data.emergencyContact is string && data.emergencyContact.size() <= 64))
+        && data.preferredLanguage in ['en', 'ta', 'hi', 'kn', 'te', 'ml', 'pa']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     function isValidCalibration(cal) {
       return cal == null || (
         cal is map
@@ -57,7 +81,8 @@ service cloud.firestore {
       return data.keys().hasAll(['deviceId', 'ownerUid', 'label', 'connectionState', 'createdAt', 'updatedAt'])
         && data.keys().hasOnly([
           'deviceId', 'ownerUid', 'label', 'connectionState',
-          'lastBatchId', 'lastReadingAt', 'calibration', 'createdAt', 'updatedAt'
+          'lastBatchId', 'lastReadingAt', 'calibration', 'calibrationStatus',
+          'credentialConfigured', 'createdAt', 'updatedAt'
         ])
         && data.deviceId == deviceId
         && isValidShortId(data.deviceId)
@@ -68,6 +93,8 @@ service cloud.firestore {
         && (!('lastBatchId' in data) || data.lastBatchId == null || isValidShortId(data.lastBatchId))
         && (!('lastReadingAt' in data) || data.lastReadingAt == null || (data.lastReadingAt is string && data.lastReadingAt.size() <= 64))
         && (!('calibration' in data) || isValidCalibration(data.calibration))
+        && (!('calibrationStatus' in data) || data.calibrationStatus in ['calibrated', 'uncalibrated'])
+        && (!('credentialConfigured' in data) || data.credentialConfigured is bool)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -94,7 +121,7 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'readingId', 'ownerUid', 'deviceId', 'batchId',
           'temperatureC', 'moistureRaw', 'moisturePercentage',
-          'timestamp', 'calibrationStatus', 'source', 'createdAt'
+          'timestamp', 'receivedAt', 'calibrationStatus', 'source', 'createdAt'
         ])
         && data.readingId == readingId
         && isValidId(data.readingId)
@@ -116,6 +143,7 @@ service cloud.firestore {
             && data.moisturePercentage == null)
         )
         && data.timestamp is string && data.timestamp.size() >= 10 && data.timestamp.size() <= 64
+        && (!('receivedAt' in data) || (data.receivedAt is string && data.receivedAt.size() >= 10 && data.receivedAt.size() <= 64))
         && data.source == 'esp32_authenticated'
         && data.createdAt is timestamp;
     }
@@ -126,19 +154,50 @@ service cloud.firestore {
     }
 
     // --------------------------------------------------------
+    // Collection: farmers/{farmerUid} (Strict Owner-Only PII Isolation)
+    // --------------------------------------------------------
+    match /farmers/{farmerUid} {
+      allow get: if isSignedIn() && isValidId(farmerUid) && request.auth.uid == farmerUid;
+      allow list: if false;
+
+      allow create: if isSignedIn()
+        && isValidId(farmerUid)
+        && request.auth.uid == farmerUid
+        && isValidFarmerProfile(incoming(), farmerUid)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isSignedIn()
+        && isValidId(farmerUid)
+        && request.auth.uid == farmerUid
+        && isValidFarmerProfile(incoming(), farmerUid)
+        && existing().farmerUid == request.auth.uid
+        && incoming().farmerUid == existing().farmerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'fullName', 'email', 'phone', 'village', 'district', 'state',
+          'farmName', 'cattleCount', 'buffaloCount', 'dairyType', 'farmSizeAcres',
+          'cooperative', 'emergencyContact', 'preferredLanguage', 'updatedAt'
+        ]);
+
+      allow delete: if isSignedIn() && isValidId(farmerUid) && request.auth.uid == farmerUid;
+    }
+
+    // --------------------------------------------------------
     // Collection: devices/{deviceId}
     // --------------------------------------------------------
     match /devices/{deviceId} {
       allow get: if isSignedIn() && isValidShortId(deviceId) && existing().ownerUid == request.auth.uid;
       allow list: if isSignedIn() && existing().ownerUid == request.auth.uid;
 
-      allow create: if isVerifiedUser()
+      allow create: if isSignedIn()
         && isValidShortId(deviceId)
         && isValidDevice(incoming(), deviceId)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
 
-      allow update: if isVerifiedUser()
+      allow update: if isSignedIn()
         && isValidShortId(deviceId)
         && isValidDevice(incoming(), deviceId)
         && existing().ownerUid == request.auth.uid
@@ -147,11 +206,11 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          incoming().diff(existing()).affectedKeys().hasOnly(['label', 'connectionState', 'lastBatchId', 'lastReadingAt', 'updatedAt'])
-          || incoming().diff(existing()).affectedKeys().hasOnly(['calibration', 'updatedAt'])
+          incoming().diff(existing()).affectedKeys().hasOnly(['label', 'connectionState', 'lastBatchId', 'lastReadingAt', 'credentialConfigured', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['calibration', 'calibrationStatus', 'updatedAt'])
         );
 
-      allow delete: if isVerifiedUser() && isValidShortId(deviceId) && existing().ownerUid == request.auth.uid;
+      allow delete: if isSignedIn() && isValidShortId(deviceId) && existing().ownerUid == request.auth.uid;
     }
 
     // --------------------------------------------------------
@@ -161,13 +220,13 @@ service cloud.firestore {
       allow get: if isSignedIn() && isValidShortId(batchId) && existing().ownerUid == request.auth.uid;
       allow list: if isSignedIn() && existing().ownerUid == request.auth.uid;
 
-      allow create: if isVerifiedUser()
+      allow create: if isSignedIn()
         && isValidShortId(batchId)
         && isValidSensorBatch(incoming(), batchId)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
 
-      allow update: if isVerifiedUser()
+      allow update: if isSignedIn()
         && isValidShortId(batchId)
         && isValidSensorBatch(incoming(), batchId)
         && existing().ownerUid == request.auth.uid
@@ -177,7 +236,7 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['deviceId', 'feedType', 'updatedAt']);
 
-      allow delete: if isVerifiedUser() && isValidShortId(batchId) && existing().ownerUid == request.auth.uid;
+      allow delete: if isSignedIn() && isValidShortId(batchId) && existing().ownerUid == request.auth.uid;
 
       // Subcollection: sensorReadings/{batchId}/readings/{readingId}
       match /readings/{readingId} {
@@ -192,7 +251,7 @@ service cloud.firestore {
           && existing().ownerUid == request.auth.uid
           && isBatchOwner(batchId);
 
-        allow create: if isVerifiedUser()
+        allow create: if isSignedIn()
           && isValidShortId(batchId)
           && isValidId(readingId)
           && isValidSensorReading(incoming(), batchId, readingId)
@@ -201,7 +260,7 @@ service cloud.firestore {
 
         allow update: if false;
 
-        allow delete: if isVerifiedUser()
+        allow delete: if isSignedIn()
           && isValidShortId(batchId)
           && isValidId(readingId)
           && existing().ownerUid == request.auth.uid

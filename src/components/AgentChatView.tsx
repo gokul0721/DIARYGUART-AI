@@ -113,7 +113,7 @@ export const AgentChatView: React.FC<AgentChatViewProps> = ({ onNavigate }) => {
           language,
           context: {
             farmer_request: text,
-            current_tool_set: 'SIH26111-Full-Toolkit'
+            current_tool_set: 'DairyGuard-Full-Toolkit'
           }
         })
       });
