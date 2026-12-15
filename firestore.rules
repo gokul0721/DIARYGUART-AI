@@ -1,0 +1,212 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: default deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --------------------------------------------------------
+    // Global Hardened Primitives
+    // --------------------------------------------------------
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 2 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidShortId(id) {
+      return id is string && id.size() >= 2 && id.size() <= 64 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    // --------------------------------------------------------
+    // Validation Blueprints
+    // --------------------------------------------------------
+    function isValidCalibration(cal) {
+      return cal == null || (
+        cal is map
+        && cal.keys().hasAll(['dryRaw', 'wetRaw', 'calibratedAt', 'calibratedByUid'])
+        && cal.keys().hasOnly(['dryRaw', 'wetRaw', 'minPct', 'maxPct', 'calibratedAt', 'calibratedByUid'])
+        && cal.dryRaw is number && cal.dryRaw >= 0 && cal.dryRaw <= 10000
+        && cal.wetRaw is number && cal.wetRaw >= 0 && cal.wetRaw <= 10000
+        && cal.dryRaw != cal.wetRaw
+        && (!('minPct' in cal) || (cal.minPct is number && cal.minPct >= 0 && cal.minPct <= 100))
+        && (!('maxPct' in cal) || (cal.maxPct is number && cal.maxPct >= 0 && cal.maxPct <= 100))
+        && cal.calibratedAt is string && cal.calibratedAt.size() >= 10 && cal.calibratedAt.size() <= 64
+        && cal.calibratedByUid == request.auth.uid
+      );
+    }
+
+    function isValidDevice(data, deviceId) {
+      return data.keys().hasAll(['deviceId', 'ownerUid', 'label', 'connectionState', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'deviceId', 'ownerUid', 'label', 'connectionState',
+          'lastBatchId', 'lastReadingAt', 'calibration', 'createdAt', 'updatedAt'
+        ])
+        && data.deviceId == deviceId
+        && isValidShortId(data.deviceId)
+        && data.ownerUid == request.auth.uid
+        && isValidId(data.ownerUid)
+        && data.label is string && data.label.size() >= 1 && data.label.size() <= 120
+        && data.connectionState in ['hardware_connected', 'hardware_disconnected']
+        && (!('lastBatchId' in data) || data.lastBatchId == null || isValidShortId(data.lastBatchId))
+        && (!('lastReadingAt' in data) || data.lastReadingAt == null || (data.lastReadingAt is string && data.lastReadingAt.size() <= 64))
+        && (!('calibration' in data) || isValidCalibration(data.calibration))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSensorBatch(data, batchId) {
+      return data.keys().hasAll(['batchId', 'ownerUid', 'deviceId', 'feedType', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['batchId', 'ownerUid', 'deviceId', 'feedType', 'createdAt', 'updatedAt'])
+        && data.batchId == batchId
+        && isValidShortId(data.batchId)
+        && data.ownerUid == request.auth.uid
+        && isValidId(data.ownerUid)
+        && isValidShortId(data.deviceId)
+        && data.feedType is string && data.feedType.size() >= 1 && data.feedType.size() <= 64
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSensorReading(data, batchId, readingId) {
+      return data.keys().hasAll([
+          'readingId', 'ownerUid', 'deviceId', 'batchId',
+          'temperatureC', 'moistureRaw', 'moisturePercentage',
+          'timestamp', 'calibrationStatus', 'source', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'readingId', 'ownerUid', 'deviceId', 'batchId',
+          'temperatureC', 'moistureRaw', 'moisturePercentage',
+          'timestamp', 'calibrationStatus', 'source', 'createdAt'
+        ])
+        && data.readingId == readingId
+        && isValidId(data.readingId)
+        && data.ownerUid == request.auth.uid
+        && isValidId(data.ownerUid)
+        && isValidShortId(data.deviceId)
+        && data.batchId == batchId
+        && isValidShortId(data.batchId)
+        && data.temperatureC is number && data.temperatureC >= -20 && data.temperatureC <= 100
+        && data.moistureRaw is number && data.moistureRaw >= 0 && data.moistureRaw <= 10000
+        && data.calibrationStatus in ['calibrated', 'uncalibrated']
+        && (
+          (data.calibrationStatus == 'calibrated'
+            && data.moisturePercentage is number
+            && data.moisturePercentage >= 0
+            && data.moisturePercentage <= 100)
+          ||
+          (data.calibrationStatus == 'uncalibrated'
+            && data.moisturePercentage == null)
+        )
+        && data.timestamp is string && data.timestamp.size() >= 10 && data.timestamp.size() <= 64
+        && data.source == 'esp32_authenticated'
+        && data.createdAt is timestamp;
+    }
+
+    function isBatchOwner(batchId) {
+      return exists(/databases/$(database)/documents/sensorReadings/$(batchId))
+        && get(/databases/$(database)/documents/sensorReadings/$(batchId)).data.ownerUid == request.auth.uid;
+    }
+
+    // --------------------------------------------------------
+    // Collection: devices/{deviceId}
+    // --------------------------------------------------------
+    match /devices/{deviceId} {
+      allow get: if isSignedIn() && isValidShortId(deviceId) && existing().ownerUid == request.auth.uid;
+      allow list: if isSignedIn() && existing().ownerUid == request.auth.uid;
+
+      allow create: if isVerifiedUser()
+        && isValidShortId(deviceId)
+        && isValidDevice(incoming(), deviceId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidShortId(deviceId)
+        && isValidDevice(incoming(), deviceId)
+        && existing().ownerUid == request.auth.uid
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().deviceId == existing().deviceId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['label', 'connectionState', 'lastBatchId', 'lastReadingAt', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['calibration', 'updatedAt'])
+        );
+
+      allow delete: if isVerifiedUser() && isValidShortId(deviceId) && existing().ownerUid == request.auth.uid;
+    }
+
+    // --------------------------------------------------------
+    // Collection: sensorReadings/{batchId}
+    // --------------------------------------------------------
+    match /sensorReadings/{batchId} {
+      allow get: if isSignedIn() && isValidShortId(batchId) && existing().ownerUid == request.auth.uid;
+      allow list: if isSignedIn() && existing().ownerUid == request.auth.uid;
+
+      allow create: if isVerifiedUser()
+        && isValidShortId(batchId)
+        && isValidSensorBatch(incoming(), batchId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidShortId(batchId)
+        && isValidSensorBatch(incoming(), batchId)
+        && existing().ownerUid == request.auth.uid
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().batchId == existing().batchId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['deviceId', 'feedType', 'updatedAt']);
+
+      allow delete: if isVerifiedUser() && isValidShortId(batchId) && existing().ownerUid == request.auth.uid;
+
+      // Subcollection: sensorReadings/{batchId}/readings/{readingId}
+      match /readings/{readingId} {
+        allow get: if isSignedIn()
+          && isValidShortId(batchId)
+          && isValidId(readingId)
+          && existing().ownerUid == request.auth.uid
+          && isBatchOwner(batchId);
+
+        allow list: if isSignedIn()
+          && isValidShortId(batchId)
+          && existing().ownerUid == request.auth.uid
+          && isBatchOwner(batchId);
+
+        allow create: if isVerifiedUser()
+          && isValidShortId(batchId)
+          && isValidId(readingId)
+          && isValidSensorReading(incoming(), batchId, readingId)
+          && incoming().createdAt == request.time
+          && isBatchOwner(batchId);
+
+        allow update: if false;
+
+        allow delete: if isVerifiedUser()
+          && isValidShortId(batchId)
+          && isValidId(readingId)
+          && existing().ownerUid == request.auth.uid
+          && isBatchOwner(batchId);
+      }
+    }
+  }
+}

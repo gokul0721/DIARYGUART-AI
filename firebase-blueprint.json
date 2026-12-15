@@ -1,0 +1,201 @@
+{
+  "entities": {
+    "Device": {
+      "title": "IoT Sensor Device",
+      "description": "Registered ESP32 silage probe device owned by an authenticated dairy farmer.",
+      "type": "object",
+      "properties": {
+        "deviceId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique hardware device identifier such as ESP32-001."
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the farmer who owns this device."
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Human-readable label for the probe."
+        },
+        "connectionState": {
+          "type": "string",
+          "enum": ["hardware_connected", "hardware_disconnected"],
+          "description": "Actual hardware connection status derived solely from authenticated readings."
+        },
+        "lastBatchId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Most recent silage batch ID associated with this device."
+        },
+        "lastReadingAt": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "ISO-8601 timestamp of the last authenticated hardware reading."
+        },
+        "calibration": {
+          "type": "object",
+          "description": "Optional soil/silage moisture calibration curve (dryRaw and wetRaw ADC values)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": ["deviceId", "ownerUid", "label", "connectionState", "createdAt", "updatedAt"]
+    },
+    "SensorBatch": {
+      "title": "Silage Sensor Batch",
+      "description": "Master batch container linking a silage batch to an authorized farmer and ESP32 probe.",
+      "type": "object",
+      "properties": {
+        "batchId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Silage batch identifier such as DG-001."
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the farmer authorized to access this batch."
+        },
+        "deviceId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Associated ESP32 hardware device ID."
+        },
+        "feedType": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "description": "Forage or silage crop type."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": ["batchId", "ownerUid", "deviceId", "feedType", "createdAt", "updatedAt"]
+    },
+    "SensorReading": {
+      "title": "IoT Sensor Reading",
+      "description": "Authenticated telemetry measurement from an ESP32 probe for a specific silage batch.",
+      "type": "object",
+      "properties": {
+        "readingId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique reading document identifier."
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the batch owner."
+        },
+        "deviceId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Hardware device identifier such as ESP32-001."
+        },
+        "batchId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Silage batch identifier such as DG-001."
+        },
+        "temperatureC": {
+          "type": "number",
+          "description": "Measured silage temperature in degrees Celsius (-20 to 100)."
+        },
+        "moistureRaw": {
+          "type": "number",
+          "description": "Raw ADC moisture sensor value (0 to 10000)."
+        },
+        "moisturePercentage": {
+          "type": "number",
+          "description": "Calibrated moisture percentage (0 to 100), present only when calibration exists."
+        },
+        "timestamp": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 64,
+          "description": "ISO-8601 measurement timestamp."
+        },
+        "calibrationStatus": {
+          "type": "string",
+          "enum": ["calibrated", "uncalibrated"],
+          "description": "Indicates whether moisturePercentage was computed from an active calibration."
+        },
+        "source": {
+          "type": "string",
+          "enum": ["esp32_authenticated"],
+          "description": "Verified hardware ingestion source."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        }
+      },
+      "required": [
+        "readingId",
+        "ownerUid",
+        "deviceId",
+        "batchId",
+        "temperatureC",
+        "moistureRaw",
+        "timestamp",
+        "calibrationStatus",
+        "source",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/devices/{deviceId}": {
+      "schema": { "$ref": "#/entities/Device" },
+      "description": "Registered ESP32 devices owned by individual farmers."
+    },
+    "/sensorReadings/{batchId}": {
+      "schema": { "$ref": "#/entities/SensorBatch" },
+      "description": "Silage batch master document for IoT sensor monitoring."
+    },
+    "/sensorReadings/{batchId}/readings/{readingId}": {
+      "schema": { "$ref": "#/entities/SensorReading" },
+      "description": "Subcollection of authenticated ESP32 readings scoped to a batch."
+    }
+  }
+}

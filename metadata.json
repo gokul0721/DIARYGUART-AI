@@ -1,0 +1,6 @@
+{
+  "name": "DairyGuard AI",
+  "description": "Agentic multimodal feed and silage quality testing and advisory system for dairy farmers (SIH26111).",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
